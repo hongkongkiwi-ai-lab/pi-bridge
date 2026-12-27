@@ -9,25 +9,30 @@
 mod http;
 mod proxy;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, mpsc};
 
+use crate::http::HttpConfig;
 use crate::proxy::ProxyConfig;
 
 pub(crate) const SERVER_NAME: &str = "pi-bridge";
 pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-const PROTOCOL_VERSION: &str = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 900;
+const DEFAULT_MAX_SESSIONS: usize = 16;
+const MAX_STDIO_LINE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Transport {
@@ -66,6 +71,18 @@ struct Cli {
     #[arg(long, env = "MCP_API_KEY")]
     api_key: Option<String>,
 
+    /// Explicitly allow binding HTTP server to a non-loopback host without an API key
+    #[arg(long, env = "MCP_ALLOW_UNAUTHENTICATED")]
+    allow_unauthenticated: bool,
+
+    /// Comma-separated allowed Origin headers for HTTP mode
+    #[arg(long, env = "MCP_ALLOWED_ORIGINS", value_delimiter = ',')]
+    allowed_origins: Vec<String>,
+
+    /// Comma-separated allowed Host headers for HTTP mode
+    #[arg(long, env = "MCP_ALLOWED_HOSTS", value_delimiter = ',')]
+    allowed_hosts: Vec<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -85,6 +102,15 @@ enum Commands {
         /// Optional API key (Bearer or X-API-Key)
         #[arg(long, env = "MCP_API_KEY")]
         api_key: Option<String>,
+        /// Explicitly allow binding HTTP server to a non-loopback host without an API key
+        #[arg(long, env = "MCP_ALLOW_UNAUTHENTICATED")]
+        allow_unauthenticated: bool,
+        /// Comma-separated allowed Origin headers
+        #[arg(long, env = "MCP_ALLOWED_ORIGINS", value_delimiter = ',')]
+        allowed_origins: Vec<String>,
+        /// Comma-separated allowed Host headers
+        #[arg(long, env = "MCP_ALLOWED_HOSTS", value_delimiter = ',')]
+        allowed_hosts: Vec<String>,
     },
     /// Run a single prompt to completion from the CLI via Pi RPC
     Run {
@@ -141,9 +167,154 @@ pub(crate) struct Session {
 
 pub(crate) type Registry = Arc<Mutex<HashMap<String, Arc<Session>>>>;
 
+pub(crate) struct RpcOutcome {
+    pub(crate) response: Option<Value>,
+    pub(crate) created_session_id: Option<String>,
+}
+
+/// Maps active JSON-RPC request IDs (serialized string form) to active Pi session IDs
+/// so `notifications/cancelled` can abort in-flight `pi_run` turns.
+fn in_flight_requests() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn request_id_key(id: &Value) -> String {
+    match id {
+        Value::String(s) => format!("s:{s}"),
+        Value::Number(n) => format!("n:{n}"),
+        other => format!("v:{other}"),
+    }
+}
+
 fn next_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     format!("pi-{}", COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+fn max_sessions_from_env() -> usize {
+    std::env::var("PI_BRIDGE_MAX_SESSIONS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_SESSIONS)
+}
+
+fn allowed_cwd_roots_from_env() -> Vec<PathBuf> {
+    let Some(raw) = std::env::var_os("PI_BRIDGE_ALLOWED_CWD") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&raw)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+fn validate_cwd_with_roots(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf> {
+    if raw.trim().is_empty() {
+        bail!("cwd must not be empty");
+    }
+    if raw.contains('\0') {
+        bail!("cwd must not contain NUL bytes");
+    }
+    let path = Path::new(raw);
+    let canonical = std::fs::canonicalize(path)
+        .with_context(|| format!("cwd does not exist or is inaccessible: {raw}"))?;
+    if !canonical.is_dir() {
+        bail!("cwd is not a directory: {}", canonical.display());
+    }
+
+    if !allowed_roots.is_empty() {
+        let mut allowed = false;
+        for root in allowed_roots {
+            if let Ok(canon_root) = std::fs::canonicalize(root) {
+                if canonical.starts_with(&canon_root) {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+        if !allowed {
+            bail!(
+                "cwd '{}' is outside PI_BRIDGE_ALLOWED_CWD",
+                canonical.display()
+            );
+        }
+    }
+
+    Ok(canonical)
+}
+
+fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    if let Some(req) = requested {
+        for &supported in SUPPORTED_PROTOCOL_VERSIONS {
+            if req == supported {
+                return supported;
+            }
+        }
+    }
+    SUPPORTED_PROTOCOL_VERSIONS[0]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLine {
+    Eof,
+    Line(String),
+    TooLong,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    let mut buf = Vec::new();
+    let mut overflowed = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if overflowed {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.is_empty() {
+                return Ok(BoundedLine::Eof);
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        }
+
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !overflowed {
+                let slice = &available[..pos];
+                if buf.len() + slice.len() > max_bytes {
+                    overflowed = true;
+                } else {
+                    buf.extend_from_slice(slice);
+                }
+            }
+            reader.consume(pos + 1);
+            if overflowed {
+                return Ok(BoundedLine::TooLong);
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(BoundedLine::Line(
+                String::from_utf8_lossy(&buf).into_owned(),
+            ));
+        } else {
+            let len = available.len();
+            if !overflowed {
+                if buf.len() + len > max_bytes {
+                    overflowed = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(available);
+                }
+            }
+            reader.consume(len);
+        }
+    }
 }
 
 /// Pull plain text out of a Pi message's `content`, which is either a string or a list of
@@ -209,9 +380,9 @@ fn resolve_pi_bin() -> Result<String> {
         return Ok(found);
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(format!("{home}/.nvm/versions/node")) {
-        let mut versions: Vec<std::path::PathBuf> = entries
+        let mut versions: Vec<PathBuf> = entries
             .filter_map(|entry| entry.ok().map(|e| e.path()))
             .collect();
         versions.sort();
@@ -227,7 +398,7 @@ fn resolve_pi_bin() -> Result<String> {
         format!("{home}/.bun/bin/pi"),
         format!("{home}/.pi/bin/pi"),
     ] {
-        candidates.push(std::path::PathBuf::from(path));
+        candidates.push(PathBuf::from(path));
     }
     for candidate in &candidates {
         if candidate.is_file() {
@@ -256,18 +427,64 @@ fn search_path(bin: &str) -> Option<String> {
     None
 }
 
+async fn terminate_session(session: &Arc<Session>) {
+    let _ = session
+        .writer
+        .send(json!({"id": next_id(), "type": "abort"}))
+        .await;
+    let mut child = session.child.lock().await;
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+pub(crate) async fn terminate_sessions_by_ids(registry: &Registry, ids: &HashSet<String>) {
+    let sessions: Vec<Arc<Session>> = {
+        let mut map = registry.lock().await;
+        ids.iter().filter_map(|id| map.remove(id)).collect()
+    };
+    for session in sessions {
+        terminate_session(&session).await;
+    }
+}
+
+pub(crate) async fn terminate_all_sessions(registry: &Registry) {
+    let sessions: Vec<Arc<Session>> = {
+        let mut map = registry.lock().await;
+        map.drain().map(|(_, s)| s).collect()
+    };
+    for session in sessions {
+        terminate_session(&session).await;
+    }
+}
+
 async fn spawn_session(
     cwd: &str,
     model_args: &[String],
     proxy: &ProxyConfig,
 ) -> Result<Arc<Session>> {
-    let pi_bin = resolve_pi_bin()?;
+    let raw_cwd = cwd.to_string();
+    let allowed_roots = allowed_cwd_roots_from_env();
+    let env_file_path = std::env::var("PI_ENV_FILE").ok();
+
+    let (canonical_cwd, pi_bin, extra_env) = tokio::task::spawn_blocking(move || {
+        let canonical_cwd = validate_cwd_with_roots(&raw_cwd, &allowed_roots)?;
+        let pi_bin = resolve_pi_bin()?;
+        let extra_env = env_file_path
+            .as_deref()
+            .map(read_env_file)
+            .unwrap_or_default();
+        Ok::<_, anyhow::Error>((canonical_cwd, pi_bin, extra_env))
+    })
+    .await
+    .context("spawn preparation task panicked")??;
+
+    let cwd_display = canonical_cwd.to_string_lossy().to_string();
     let mut cmd = Command::new(&pi_bin);
     cmd.arg("--mode")
         .arg("rpc")
         .arg("--no-session")
         .args(model_args)
-        .current_dir(cwd)
+        .current_dir(&canonical_cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -276,16 +493,14 @@ async fn spawn_session(
     // `pi` is a `#!/usr/bin/env node` script, so its own bin directory has to be on the child's
     // PATH: resolving the binary but leaving PATH alone still failed with
     // "env: node: No such file or directory" under a curated environment.
-    if let Some(dir) = std::path::Path::new(&pi_bin).parent() {
+    if let Some(dir) = Path::new(&pi_bin).parent() {
         let existing = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
         let joined = format!("{}:{existing}", dir.display());
         cmd.env("PATH", joined);
     }
 
-    if let Ok(env_file) = std::env::var("PI_ENV_FILE") {
-        for (key, value) in read_env_file(&env_file) {
-            cmd.env(key, value);
-        }
+    for (key, value) in extra_env {
+        cmd.env(key, value);
     }
 
     // Apply resolved proxy settings after PI_ENV_FILE so explicit CLI --proxy/--no-proxy
@@ -294,7 +509,7 @@ async fn spawn_session(
 
     let mut child = cmd
         .spawn()
-        .with_context(|| format!("failed to start {pi_bin} --mode rpc in {cwd}"))?;
+        .with_context(|| format!("failed to start {pi_bin} --mode rpc in {cwd_display}"))?;
 
     let pid = child.id();
     let mut stdin = child
@@ -308,7 +523,7 @@ async fn spawn_session(
     let stderr = child.stderr.take();
 
     let id = next_id();
-    let live = std::sync::Arc::new(Mutex::new(Live {
+    let live = Arc::new(Mutex::new(Live {
         status: Status::Running,
         last_event: "spawned".into(),
         assistant_text: String::new(),
@@ -316,7 +531,7 @@ async fn spawn_session(
         started: Instant::now(),
         last_error: None,
     }));
-    let turn_done = std::sync::Arc::new(Notify::new());
+    let turn_done = Arc::new(Notify::new());
 
     // Writer task: one JSON record per line, serialized so concurrent callers cannot interleave.
     let (tx, mut rx) = mpsc::channel::<Value>(64);
@@ -332,75 +547,86 @@ async fn spawn_session(
         }
     });
 
-    // Reader task: fold every stdout record into the live view.
+    // Reader task: fold every stdout record into the live view with bounded line reads.
     let live_reader = live.clone();
     let notify_reader = turn_done.clone();
     let tx_reader = tx.clone();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            let kind = record
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown")
-                .to_string();
-
-            if kind == "response"
-                && record.get("command").and_then(Value::as_str) == Some("get_last_assistant_text")
-            {
-                if let Some(text) = record.pointer("/data/text").and_then(Value::as_str) {
-                    if !text.trim().is_empty() {
-                        live_reader.lock().await.assistant_text = text.to_string();
-                    }
+        let mut reader = BufReader::new(stdout);
+        loop {
+            match read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES).await {
+                Ok(BoundedLine::Eof) | Err(_) => break,
+                Ok(BoundedLine::TooLong) => {
+                    live_reader.lock().await.last_error = Some(format!(
+                        "dropped oversized stdout line exceeding {MAX_STDIO_LINE_BYTES} bytes"
+                    ));
+                    continue;
                 }
-                continue;
-            }
-
-            // `message_end` carries the assistant's reply before `turn_end` fires, so recording it
-            // here removes the race between the turn ending and the text response arriving.
-            if kind == "message_end" {
-                let message = record.get("message").cloned().unwrap_or(Value::Null);
-                if message.get("role").and_then(Value::as_str) == Some("assistant") {
-                    let text = extract_text(&message);
-                    if !text.trim().is_empty() {
-                        live_reader.lock().await.assistant_text = text;
+                Ok(BoundedLine::Line(line)) => {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
-                }
-            }
+                    let Ok(record) = serde_json::from_str::<Value>(trimmed) else {
+                        continue;
+                    };
+                    let kind = record
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string();
 
-            {
-                let mut live = live_reader.lock().await;
-                live.last_event = kind.clone();
-                // Only the events that actually begin or end work may move the status; response
-                // acks and queue chatter must not flip an idle session back to running.
-                match kind.as_str() {
-                    "turn_end" | "agent_end" => {
-                        if kind == "turn_end" {
-                            live.turns += 1;
+                    if kind == "response"
+                        && record.get("command").and_then(Value::as_str)
+                            == Some("get_last_assistant_text")
+                    {
+                        if let Some(text) = record.pointer("/data/text").and_then(Value::as_str) {
+                            if !text.trim().is_empty() {
+                                live_reader.lock().await.assistant_text = text.to_string();
+                            }
                         }
-                        live.status = Status::Idle;
+                        continue;
                     }
-                    "agent_start" | "turn_start" => live.status = Status::Running,
-                    _ => {}
-                }
-                if let Some(err) = record.get("error").and_then(Value::as_str) {
-                    live.last_error = Some(err.to_string());
-                }
-            }
 
-            if kind == "turn_end" || kind == "agent_end" {
-                // Ask Pi for the turn's final text; the response lands in the reader above.
-                let request =
-                    json!({"id": format!("text-{}", next_id()), "type": "get_last_assistant_text"});
-                let _ = tx_reader.send(request).await;
-                notify_reader.notify_waiters();
+                    // `message_end` carries the assistant's reply before `turn_end` fires, so recording it
+                    // here removes the race between the turn ending and the text response arriving.
+                    if kind == "message_end" {
+                        let message = record.get("message").cloned().unwrap_or(Value::Null);
+                        if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                            let text = extract_text(&message);
+                            if !text.trim().is_empty() {
+                                live_reader.lock().await.assistant_text = text;
+                            }
+                        }
+                    }
+
+                    {
+                        let mut live = live_reader.lock().await;
+                        live.last_event = kind.clone();
+                        // Only the events that actually begin or end work may move the status; response
+                        // acks and queue chatter must not flip an idle session back to running.
+                        match kind.as_str() {
+                            "turn_end" | "agent_end" => {
+                                if kind == "turn_end" {
+                                    live.turns += 1;
+                                }
+                                live.status = Status::Idle;
+                            }
+                            "agent_start" | "turn_start" => live.status = Status::Running,
+                            _ => {}
+                        }
+                        if let Some(err) = record.get("error").and_then(Value::as_str) {
+                            live.last_error = Some(err.to_string());
+                        }
+                    }
+
+                    if kind == "turn_end" || kind == "agent_end" {
+                        // Ask Pi for the turn's final text; the response lands in the reader above.
+                        let request = json!({"id": format!("text-{}", next_id()), "type": "get_last_assistant_text"});
+                        let _ = tx_reader.send(request).await;
+                        notify_reader.notify_waiters();
+                    }
+                }
             }
         }
         live_reader.lock().await.status = Status::Exited;
@@ -410,22 +636,55 @@ async fn spawn_session(
     if let Some(stderr) = stderr {
         let live_stderr = live.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                live_stderr.lock().await.last_error = Some(line);
+            let mut reader = BufReader::new(stderr);
+            loop {
+                match read_bounded_line(&mut reader, MAX_STDERR_LINE_BYTES).await {
+                    Ok(BoundedLine::Eof) | Err(_) => break,
+                    Ok(BoundedLine::TooLong) => {
+                        live_stderr.lock().await.last_error = Some(format!(
+                            "dropped oversized stderr line exceeding {MAX_STDERR_LINE_BYTES} bytes"
+                        ));
+                    }
+                    Ok(BoundedLine::Line(line)) => {
+                        live_stderr.lock().await.last_error = Some(line);
+                    }
+                }
             }
         });
     }
 
-    Ok(std::sync::Arc::new(Session {
+    Ok(Arc::new(Session {
         id,
-        cwd: cwd.to_string(),
+        cwd: cwd_display,
         pid,
         writer: tx,
         live,
         turn_done,
         child: Mutex::new(child),
     }))
+}
+
+async fn check_session_capacity(registry: &Registry, max_sessions: usize) -> Result<()> {
+    let active = registry.lock().await.len();
+    if active >= max_sessions {
+        bail!("session capacity reached ({active}/{max_sessions}); stop an existing session first");
+    }
+    Ok(())
+}
+
+async fn register_session_with_cap(
+    registry: &Registry,
+    session: Arc<Session>,
+    max_sessions: usize,
+) -> Result<()> {
+    let mut map = registry.lock().await;
+    if map.len() >= max_sessions {
+        drop(map);
+        terminate_session(&session).await;
+        bail!("session capacity reached ({max_sessions}); stop an existing session first");
+    }
+    map.insert(session.id.clone(), session);
+    Ok(())
 }
 
 async fn wait_for_turn(session: &Session, timeout: Duration) -> Result<String> {
@@ -464,6 +723,12 @@ fn tool_definitions() -> Value {
                     "timeout_secs": {"type": "integer", "description": "Seconds to wait before giving up. Default 900."}
                 },
                 "required": ["prompt", "cwd"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
             }
         },
         {
@@ -477,6 +742,12 @@ fn tool_definitions() -> Value {
                     "model": {"type": "string"}
                 },
                 "required": ["prompt", "cwd"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
             }
         },
         {
@@ -485,6 +756,12 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {"session": {"type": "string"}}
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         },
         {
@@ -497,6 +774,12 @@ fn tool_definitions() -> Value {
                     "message": {"type": "string"}
                 },
                 "required": ["session", "message"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
             }
         },
         {
@@ -506,6 +789,12 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {"session": {"type": "string"}},
                 "required": ["session"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         },
         {
@@ -515,6 +804,12 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {"session": {"type": "string"}},
                 "required": ["session"]
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
             }
         }
     ])
@@ -542,12 +837,31 @@ async fn status_json(session: &Session) -> Value {
     })
 }
 
-fn text_result(text: impl Into<String>) -> Result<Value> {
-    Ok(json!({"content": [{"type": "text", "text": text.into()}]}))
+fn text_result(text: impl Into<String>) -> Value {
+    json!({"content": [{"type": "text", "text": text.into()}]})
 }
 
-fn error_result(text: impl Into<String>) -> Result<Value> {
-    Ok(json!({"content": [{"type": "text", "text": text.into()}], "isError": true}))
+fn error_result(text: impl Into<String>) -> Value {
+    json!({"content": [{"type": "text", "text": text.into()}], "isError": true})
+}
+
+enum ToolCallError {
+    InvalidParams(String),
+    Internal(String),
+}
+
+struct ToolCallOutput {
+    value: Value,
+    created_session_id: Option<String>,
+}
+
+impl ToolCallOutput {
+    fn plain(value: Value) -> Self {
+        Self {
+            value,
+            created_session_id: None,
+        }
+    }
 }
 
 async fn call_tool(
@@ -555,80 +869,153 @@ async fn call_tool(
     proxy: &ProxyConfig,
     name: &str,
     args: &Value,
-) -> Result<Value> {
-    let str_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
+    rpc_id: Option<&Value>,
+) -> std::result::Result<ToolCallOutput, ToolCallError> {
+    let Some(args_obj) = args.as_object() else {
+        return Err(ToolCallError::InvalidParams(
+            "arguments must be a JSON object".to_string(),
+        ));
+    };
+
+    let str_arg = |key: &str| {
+        args_obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let max_sessions = max_sessions_from_env();
 
     match name {
         "pi_run" => {
             let (Some(prompt), Some(cwd)) = (str_arg("prompt"), str_arg("cwd")) else {
-                return error_result("prompt and cwd are required");
+                return Err(ToolCallError::InvalidParams(
+                    "prompt and cwd are required".to_string(),
+                ));
             };
+            if let Err(err) = check_session_capacity(&registry, max_sessions).await {
+                return Ok(ToolCallOutput::plain(error_result(err.to_string())));
+            }
             let session =
-                spawn_session(&cwd, &model_args(str_arg("model").as_deref()), proxy).await?;
-            registry
-                .lock()
-                .await
-                .insert(session.id.clone(), session.clone());
+                match spawn_session(&cwd, &model_args(str_arg("model").as_deref()), proxy).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(ToolCallOutput::plain(error_result(err.to_string()))),
+                };
+            if let Err(err) =
+                register_session_with_cap(&registry, session.clone(), max_sessions).await
+            {
+                return Ok(ToolCallOutput::plain(error_result(err.to_string())));
+            }
+
+            let in_flight_key = rpc_id.map(request_id_key);
+            if let Some(ref key) = in_flight_key {
+                in_flight_requests()
+                    .lock()
+                    .await
+                    .insert(key.clone(), session.id.clone());
+            }
+
             let request = json!({"id": next_id(), "type": "prompt", "message": prompt});
-            session.writer.send(request).await?;
-            let timeout_secs = args
+            if let Err(err) = session.writer.send(request).await {
+                if let Some(ref key) = in_flight_key {
+                    in_flight_requests().lock().await.remove(key);
+                }
+                registry.lock().await.remove(&session.id);
+                terminate_session(&session).await;
+                return Err(ToolCallError::Internal(format!(
+                    "failed to send prompt to pi subprocess: {err}"
+                )));
+            }
+
+            let timeout_secs = args_obj
                 .get("timeout_secs")
                 .and_then(Value::as_u64)
                 .unwrap_or(DEFAULT_RUN_TIMEOUT_SECS);
-            match wait_for_turn(&session, Duration::from_secs(timeout_secs)).await {
+            let outcome = wait_for_turn(&session, Duration::from_secs(timeout_secs)).await;
+            let status = status_json(&session).await;
+
+            if let Some(ref key) = in_flight_key {
+                in_flight_requests().lock().await.remove(key);
+            }
+            registry.lock().await.remove(&session.id);
+            terminate_session(&session).await;
+
+            match outcome {
                 Ok(text) => {
-                    let status = status_json(&session).await;
                     let body = if text.trim().is_empty() {
-                        "(no assistant text)"
+                        "(no assistant text)".to_string()
                     } else {
-                        &text
+                        text
                     };
-                    text_result(format!(
-                        "{body}\n\n[session {}] status={} turns={} elapsed={}s",
+                    Ok(ToolCallOutput::plain(text_result(format!(
+                        "{body}\n\n[session={} status={} turns={} elapsed={}s]",
                         session.id,
                         status["status"].as_str().unwrap_or("?"),
                         status["turns"],
                         status["elapsed_secs"]
-                    ))
+                    ))))
                 }
                 Err(err) => {
-                    let status = serde_json::to_string_pretty(&status_json(&session).await)?;
-                    error_result(format!("{err}\n{status}"))
+                    let status_str = serde_json::to_string_pretty(&status).unwrap_or_default();
+                    Ok(ToolCallOutput::plain(error_result(format!(
+                        "{err}\n{status_str}"
+                    ))))
                 }
             }
         }
         "pi_start" => {
             let (Some(prompt), Some(cwd)) = (str_arg("prompt"), str_arg("cwd")) else {
-                return error_result("prompt and cwd are required");
+                return Err(ToolCallError::InvalidParams(
+                    "prompt and cwd are required".to_string(),
+                ));
             };
+            if let Err(err) = check_session_capacity(&registry, max_sessions).await {
+                return Ok(ToolCallOutput::plain(error_result(err.to_string())));
+            }
             let session =
-                spawn_session(&cwd, &model_args(str_arg("model").as_deref()), proxy).await?;
-            registry
-                .lock()
-                .await
-                .insert(session.id.clone(), session.clone());
+                match spawn_session(&cwd, &model_args(str_arg("model").as_deref()), proxy).await {
+                    Ok(s) => s,
+                    Err(err) => return Ok(ToolCallOutput::plain(error_result(err.to_string()))),
+                };
+            if let Err(err) =
+                register_session_with_cap(&registry, session.clone(), max_sessions).await
+            {
+                return Ok(ToolCallOutput::plain(error_result(err.to_string())));
+            }
             let request = json!({"id": next_id(), "type": "prompt", "message": prompt});
-            session.writer.send(request).await?;
-            text_result(format!(
-                "started {} in {} (pid {})\nfollow with pi_status session={}",
-                session.id,
-                session.cwd,
-                session.pid.map(|p| p.to_string()).unwrap_or_default(),
-                session.id
-            ))
+            if let Err(err) = session.writer.send(request).await {
+                registry.lock().await.remove(&session.id);
+                terminate_session(&session).await;
+                return Err(ToolCallError::Internal(format!(
+                    "failed to send prompt to pi subprocess: {err}"
+                )));
+            }
+            let sid = session.id.clone();
+            Ok(ToolCallOutput {
+                value: text_result(format!(
+                    "started {} in {} (pid {})\nfollow with pi_status session={}",
+                    session.id,
+                    session.cwd,
+                    session.pid.map(|p| p.to_string()).unwrap_or_default(),
+                    session.id
+                )),
+                created_session_id: Some(sid),
+            })
         }
         "pi_status" => {
             let sessions = registry.lock().await;
             if let Some(id) = str_arg("session") {
                 return match sessions.get(&id) {
-                    Some(session) => {
-                        text_result(serde_json::to_string_pretty(&status_json(session).await)?)
-                    }
-                    None => error_result(format!("unknown session: {id}")),
+                    Some(session) => Ok(ToolCallOutput::plain(text_result(
+                        serde_json::to_string_pretty(&status_json(session).await)
+                            .unwrap_or_default(),
+                    ))),
+                    None => Ok(ToolCallOutput::plain(error_result(format!(
+                        "unknown session: {id}"
+                    )))),
                 };
             }
             if sessions.is_empty() {
-                return text_result("no sessions");
+                return Ok(ToolCallOutput::plain(text_result("no sessions")));
             }
             let ids: Vec<String> = sessions.keys().cloned().collect();
             let mut out = Vec::new();
@@ -637,56 +1024,72 @@ async fn call_tool(
                     out.push(status_json(session).await);
                 }
             }
-            text_result(serde_json::to_string_pretty(&Value::Array(out))?)
+            Ok(ToolCallOutput::plain(text_result(
+                serde_json::to_string_pretty(&Value::Array(out)).unwrap_or_default(),
+            )))
         }
         "pi_say" => {
             let (Some(id), Some(message)) = (str_arg("session"), str_arg("message")) else {
-                return error_result("session and message are required");
+                return Err(ToolCallError::InvalidParams(
+                    "session and message are required".to_string(),
+                ));
             };
             let session = registry.lock().await.get(&id).cloned();
             let Some(session) = session else {
-                return error_result(format!("unknown session: {id}"));
+                return Ok(ToolCallOutput::plain(error_result(format!(
+                    "unknown session: {id}"
+                ))));
             };
             session
                 .writer
                 .send(json!({"id": next_id(), "type": "prompt", "message": message}))
-                .await?;
-            text_result(format!("sent to {id}"))
+                .await
+                .map_err(|e| ToolCallError::Internal(format!("failed to send message: {e}")))?;
+            Ok(ToolCallOutput::plain(text_result(format!("sent to {id}"))))
         }
         "pi_cancel" => {
             let Some(id) = str_arg("session") else {
-                return error_result("session is required");
+                return Err(ToolCallError::InvalidParams(
+                    "session is required".to_string(),
+                ));
             };
             let session = registry.lock().await.get(&id).cloned();
             let Some(session) = session else {
-                return error_result(format!("unknown session: {id}"));
+                return Ok(ToolCallOutput::plain(error_result(format!(
+                    "unknown session: {id}"
+                ))));
             };
             session
                 .writer
                 .send(json!({"id": next_id(), "type": "abort"}))
-                .await?;
-            text_result(format!("abort requested for {id}"))
+                .await
+                .map_err(|e| ToolCallError::Internal(format!("failed to send abort: {e}")))?;
+            Ok(ToolCallOutput::plain(text_result(format!(
+                "abort requested for {id}"
+            ))))
         }
         "pi_stop" => {
             let Some(id) = str_arg("session") else {
-                return error_result("session is required");
+                return Err(ToolCallError::InvalidParams(
+                    "session is required".to_string(),
+                ));
             };
             let session = registry.lock().await.remove(&id);
             let Some(session) = session else {
-                return error_result(format!("unknown session: {id}"));
+                return Ok(ToolCallOutput::plain(error_result(format!(
+                    "unknown session: {id}"
+                ))));
             };
-            let _ = session
-                .writer
-                .send(json!({"id": next_id(), "type": "abort"}))
-                .await;
-            let _ = session.child.lock().await.kill().await;
-            text_result(format!("stopped {id}"))
+            terminate_session(&session).await;
+            Ok(ToolCallOutput::plain(text_result(format!("stopped {id}"))))
         }
-        other => error_result(format!("unknown tool: {other}")),
+        other => Err(ToolCallError::InvalidParams(format!(
+            "unknown tool: {other}"
+        ))),
     }
 }
 
-// ── MCP JSON-RPC dispatch & transports ──────────────────────────────────────────
+// ── MCP JSON-RPC dispatch & transports ───────────────────────────────────────────
 
 pub(crate) fn result_envelope(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
@@ -696,59 +1099,106 @@ pub(crate) fn error_envelope(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-pub(crate) async fn handle_rpc_request(
+async fn handle_cancelled_notification(registry: &Registry, request: &Value) {
+    let Some(req_id) = request.pointer("/params/requestId") else {
+        return;
+    };
+    let key = request_id_key(req_id);
+    let session_id = in_flight_requests().lock().await.get(&key).cloned();
+    if let Some(sid) = session_id {
+        let session = registry.lock().await.get(&sid).cloned();
+        if let Some(session) = session {
+            let _ = session
+                .writer
+                .send(json!({"id": next_id(), "type": "abort"}))
+                .await;
+        }
+    }
+}
+
+pub(crate) async fn handle_rpc_request_tracked(
     registry: Registry,
     proxy: Arc<ProxyConfig>,
     request: Value,
-) -> Option<Value> {
-    let id = request.get("id").cloned().unwrap_or(Value::Null);
+) -> RpcOutcome {
+    let id = request.get("id").cloned();
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
 
-    // Notifications carry no id and expect no reply.
-    if id.is_null() {
-        return None;
-    }
+    // Missing "id" denotes a JSON-RPC notification; explicit `"id": null` is a request.
+    let Some(id) = id else {
+        if method == "notifications/cancelled" {
+            handle_cancelled_notification(&registry, &request).await;
+        }
+        return RpcOutcome {
+            response: None,
+            created_session_id: None,
+        };
+    };
 
+    let mut created_session_id = None;
     let response = match method.as_str() {
-        "initialize" => result_envelope(
-            &id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {"listChanged": false}},
-                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
-            }),
-        ),
+        "initialize" => {
+            let requested_version = request
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str);
+            let negotiated = negotiate_protocol_version(requested_version);
+            result_envelope(
+                &id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+                }),
+            )
+        }
         "ping" => result_envelope(&id, json!({})),
         "tools/list" => result_envelope(&id, json!({"tools": tool_definitions()})),
         "tools/call" => {
-            let name = request
-                .pointer("/params/name")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let args = request
-                .pointer("/params/arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            match call_tool(registry, &proxy, &name, &args).await {
-                Ok(result) => result_envelope(&id, result),
-                Err(err) => error_envelope(&id, -32603, &err.to_string()),
+            let Some(name) = request.pointer("/params/name").and_then(Value::as_str) else {
+                return RpcOutcome {
+                    response: Some(error_envelope(&id, -32602, "missing tool name")),
+                    created_session_id: None,
+                };
+            };
+            let args = match request.pointer("/params/arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return RpcOutcome {
+                        response: Some(error_envelope(
+                            &id,
+                            -32602,
+                            "tool arguments must be a JSON object",
+                        )),
+                        created_session_id: None,
+                    };
+                }
+            };
+            match call_tool(registry, &proxy, name, &args, Some(&id)).await {
+                Ok(output) => {
+                    created_session_id = output.created_session_id;
+                    result_envelope(&id, output.value)
+                }
+                Err(ToolCallError::InvalidParams(msg)) => error_envelope(&id, -32602, &msg),
+                Err(ToolCallError::Internal(msg)) => error_envelope(&id, -32603, &msg),
             }
         }
         other => error_envelope(&id, -32601, &format!("method not found: {other}")),
     };
 
-    Some(response)
+    RpcOutcome {
+        response: Some(response),
+        created_session_id,
+    }
 }
 
 async fn run_stdio(registry: Registry, proxy: Arc<ProxyConfig>) -> Result<()> {
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
-
-    tokio::spawn(async move {
+    let writer_handle = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         while let Some(message) = out_rx.recv().await {
             let line = format!("{message}\n");
@@ -759,26 +1209,55 @@ async fn run_stdio(registry: Registry, proxy: Arc<ProxyConfig>) -> Result<()> {
         }
     });
 
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim().to_string();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(request) = serde_json::from_str::<Value>(&line) else {
-            continue;
+    let mut reader = BufReader::new(tokio::io::stdin());
+    let shutdown = http::shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        let line_res = tokio::select! {
+            _ = &mut shutdown => break,
+            res = read_bounded_line(&mut reader, MAX_STDIO_LINE_BYTES) => res,
         };
 
-        let registry = registry.clone();
-        let proxy = proxy.clone();
-        let out_tx = out_tx.clone();
-        tokio::spawn(async move {
-            if let Some(response) = handle_rpc_request(registry, proxy, request).await {
-                let _ = out_tx.send(response).await;
+        match line_res {
+            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::TooLong) => {
+                let _ = out_tx
+                    .send(error_envelope(
+                        &Value::Null,
+                        -32600,
+                        "request line exceeds maximum allowed size",
+                    ))
+                    .await;
+                continue;
             }
-        });
+            Ok(BoundedLine::Line(line)) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
+                    let _ = out_tx
+                        .send(error_envelope(&Value::Null, -32700, "parse error"))
+                        .await;
+                    continue;
+                };
+                let registry = registry.clone();
+                let proxy = proxy.clone();
+                let out_tx = out_tx.clone();
+                tokio::spawn(async move {
+                    let outcome = handle_rpc_request_tracked(registry, proxy, request).await;
+                    if let Some(response) = outcome.response {
+                        let _ = out_tx.send(response).await;
+                    }
+                });
+            }
+        }
     }
 
+    drop(out_tx);
+    terminate_all_sessions(&registry).await;
+    let _ = writer_handle.await;
     Ok(())
 }
 
@@ -791,9 +1270,12 @@ async fn run_cli_prompt(
 ) -> Result<()> {
     let session = spawn_session(cwd, &model_args(model), proxy).await?;
     let request = json!({"id": next_id(), "type": "prompt", "message": prompt});
-    session.writer.send(request).await?;
+    if let Err(err) = session.writer.send(request).await {
+        terminate_session(&session).await;
+        return Err(anyhow!("failed to send prompt: {err}"));
+    }
     let result = wait_for_turn(&session, Duration::from_secs(timeout_secs)).await;
-    let _ = session.child.lock().await.kill().await;
+    terminate_session(&session).await;
     let text = result?;
     println!("{text}");
     Ok(())
@@ -814,7 +1296,20 @@ async fn main() -> Result<()> {
             host,
             port,
             api_key,
-        }) => http::serve(&host, port, api_key, registry, proxy).await,
+            allow_unauthenticated,
+            allowed_origins,
+            allowed_hosts,
+        }) => {
+            let cfg = HttpConfig {
+                host,
+                port,
+                api_key,
+                allow_unauthenticated,
+                allowed_origins,
+                allowed_hosts,
+            };
+            http::serve(cfg, registry, proxy).await
+        }
         Some(Commands::Run {
             prompt,
             cwd,
@@ -823,7 +1318,17 @@ async fn main() -> Result<()> {
         }) => run_cli_prompt(&prompt, &cwd, model.as_deref(), timeout_secs, &proxy).await,
         None => match cli.transport {
             Transport::Stdio => run_stdio(registry, proxy).await,
-            Transport::Http => http::serve(&cli.host, cli.port, cli.api_key, registry, proxy).await,
+            Transport::Http => {
+                let cfg = HttpConfig {
+                    host: cli.host,
+                    port: cli.port,
+                    api_key: cli.api_key,
+                    allow_unauthenticated: cli.allow_unauthenticated,
+                    allowed_origins: cli.allowed_origins,
+                    allowed_hosts: cli.allowed_hosts,
+                };
+                http::serve(cfg, registry, proxy).await
+            }
         },
     }
 }
@@ -887,6 +1392,183 @@ mod tests {
     }
 
     #[test]
+    fn protocol_version_negotiation_supports_known_and_falls_back() {
+        assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(Some("2099-01-01")), "2025-06-18");
+        assert_eq!(negotiate_protocol_version(None), "2025-06-18");
+    }
+
+    #[test]
+    fn cwd_validation_rejects_invalid_nul_and_outside_allowlist() {
+        assert!(validate_cwd_with_roots("", &[]).is_err());
+        assert!(validate_cwd_with_roots("/tmp\0evil", &[]).is_err());
+        assert!(validate_cwd_with_roots("/nonexistent/pi-bridge-path-xyz", &[]).is_err());
+
+        let base = std::env::temp_dir().join("pi-bridge-cwd-test");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        assert!(validate_cwd_with_roots(allowed.to_str().unwrap(), &[]).is_ok());
+        assert!(
+            validate_cwd_with_roots(allowed.to_str().unwrap(), std::slice::from_ref(&allowed))
+                .is_ok()
+        );
+        assert!(validate_cwd_with_roots(outside.to_str().unwrap(), &[allowed]).is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_enforces_limit_without_breaking_stream() {
+        let data = b"ok1\n0123456789abcdef\nok2\n";
+        let mut reader = BufReader::new(&data[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            BoundedLine::Line("ok1".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            BoundedLine::TooLong
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            BoundedLine::Line("ok2".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 8).await.unwrap(),
+            BoundedLine::Eof
+        );
+    }
+
+    #[tokio::test]
+    async fn rpc_dispatch_handles_protocol_negotiation_null_id_and_invalid_params() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        let proxy = Arc::new(ProxyConfig::default());
+
+        // Protocol negotiation
+        let init = handle_rpc_request_tracked(
+            registry.clone(),
+            proxy.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"}
+            }),
+        )
+        .await;
+        assert_eq!(
+            init.response.unwrap()["result"]["protocolVersion"],
+            "2024-11-05"
+        );
+
+        // Missing id -> notification -> no response
+        let notif = handle_rpc_request_tracked(
+            registry.clone(),
+            proxy.clone(),
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}),
+        )
+        .await;
+        assert!(notif.response.is_none());
+
+        // Explicit id: null -> response with id: null
+        let null_req = handle_rpc_request_tracked(
+            registry.clone(),
+            proxy.clone(),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+        )
+        .await;
+        let null_resp = null_req.response.unwrap();
+        assert_eq!(null_resp["id"], Value::Null);
+        assert_eq!(null_resp["result"], json!({}));
+
+        // Unknown tool -> -32602
+        let unknown = handle_rpc_request_tracked(
+            registry.clone(),
+            proxy.clone(),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "no_such_tool", "arguments": {}}
+            }),
+        )
+        .await;
+        assert_eq!(unknown.response.unwrap()["error"]["code"], -32602);
+
+        // Missing required tool params -> -32602
+        let missing = handle_rpc_request_tracked(
+            registry,
+            proxy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "pi_run", "arguments": {"prompt": "hi"}}
+            }),
+        )
+        .await;
+        assert_eq!(missing.response.unwrap()["error"]["code"], -32602);
+    }
+
+    #[tokio::test]
+    async fn session_capacity_check_enforces_limit() {
+        let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+        assert!(check_session_capacity(&registry, 1).await.is_ok());
+
+        let child = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 5")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        let session = Arc::new(Session {
+            id: "pi-cap-test".to_string(),
+            cwd: "/tmp".to_string(),
+            pid: child.id(),
+            writer: tx,
+            live: Arc::new(Mutex::new(Live {
+                status: Status::Running,
+                last_event: "spawned".into(),
+                assistant_text: String::new(),
+                turns: 0,
+                started: Instant::now(),
+                last_error: None,
+            })),
+            turn_done: Arc::new(Notify::new()),
+            child: Mutex::new(child),
+        });
+        register_session_with_cap(&registry, session, 1)
+            .await
+            .unwrap();
+        assert!(check_session_capacity(&registry, 1).await.is_err());
+
+        terminate_all_sessions(&registry).await;
+        assert!(registry.lock().await.is_empty());
+    }
+
+    #[test]
+    fn all_six_tools_have_annotations() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        for tool in tools {
+            let ann = tool["annotations"].as_object().unwrap();
+            assert!(ann.contains_key("readOnlyHint"));
+            assert!(ann.contains_key("destructiveHint"));
+            assert!(ann.contains_key("idempotentHint"));
+            assert!(ann.contains_key("openWorldHint"));
+            if tool["name"] == "pi_status" {
+                assert_eq!(ann["readOnlyHint"], Value::Bool(true));
+                assert_eq!(ann["destructiveHint"], Value::Bool(false));
+            }
+        }
+    }
+
+    #[test]
     fn cli_parses_global_proxy_and_hosting_modes() {
         let default_cli = Cli::try_parse_from(["pi-bridge"]).unwrap();
         assert_eq!(default_cli.transport, Transport::Stdio);
@@ -901,6 +1583,11 @@ mod tests {
             "9090",
             "--api-key",
             "k123",
+            "--allow-unauthenticated",
+            "--allowed-origins",
+            "https://app.example.com",
+            "--allowed-hosts",
+            "mcp.example.com",
             "--proxy",
             "http://proxy:8080",
             "--no-proxy",
@@ -914,10 +1601,16 @@ mod tests {
                 host,
                 port,
                 api_key,
+                allow_unauthenticated,
+                allowed_origins,
+                allowed_hosts,
             }) => {
                 assert_eq!(host, "0.0.0.0");
                 assert_eq!(port, 9090);
                 assert_eq!(api_key.as_deref(), Some("k123"));
+                assert!(allow_unauthenticated);
+                assert_eq!(allowed_origins, vec!["https://app.example.com".to_string()]);
+                assert_eq!(allowed_hosts, vec!["mcp.example.com".to_string()]);
             }
             other => panic!("expected Http subcommand, got {other:?}"),
         }
