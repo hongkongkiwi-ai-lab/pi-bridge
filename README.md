@@ -1,13 +1,16 @@
-# pi-bridge
+![Agents  /  RPC · Session control](.github/readme.svg)
 
-An MCP server and CLI bridge that drives the [Pi coding agent](https://github.com/earendil-works/pi)
-over its own RPC protocol, so any MCP client — Hermes, an editor, another agent — can start work in
-a repository, watch it run, steer it mid-turn, and stop it cleanly.
+# Pi Bridge
 
-`pi -p "task"` is a one-shot: it blocks, tells you nothing until it exits, and you cannot correct
-it while it works. Pi's RPC mode (`pi --mode rpc`) is a long-lived process speaking JSONL on
-stdin/stdout. This bridge turns that into six MCP tools over stdio or Streamable HTTP, plus a direct
-CLI runner.
+**Start the Pi coding agent in a repository, see what it is doing and steer the same session from an MCP client.**
+
+[Install](#install) · [Tools](#tools) · [Run modes](#hosting--usage-modes) · [Configuration](#configuration)
+
+Use `pi_run` for one prompt when you only need the final answer. For work you want to supervise, keep the session ID from `pi_start`.
+
+**Start** `pi_start` → **Check progress** `pi_status` → **Send feedback** `pi_say` → **Close** `pi_stop`
+
+The bridge speaks [Pi](https://github.com/earendil-works/pi) RPC over JSONL and exposes MCP over stdio or Streamable HTTP. You can also run it directly from the CLI.
 
 ## Tools
 
