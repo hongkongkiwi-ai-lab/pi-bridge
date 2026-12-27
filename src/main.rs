@@ -6,21 +6,101 @@
 //! another agent) can start work, watch it, steer it and cancel it instead of blocking on a
 //! one-shot `pi -p` call.
 
+mod http;
+mod proxy;
+
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Notify, mpsc};
 
-const SERVER_NAME: &str = "pi-bridge";
-const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+use crate::proxy::ProxyConfig;
+
+pub(crate) const SERVER_NAME: &str = "pi-bridge";
+pub(crate) const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const DEFAULT_RUN_TIMEOUT_SECS: u64 = 900;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Transport {
+    Stdio,
+    Http,
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = SERVER_NAME,
+    version = SERVER_VERSION,
+    about = "MCP server and CLI bridge for the Pi coding agent over its RPC protocol"
+)]
+struct Cli {
+    /// Outbound proxy URL for Pi subprocesses (overrides MCP_PROXY, HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, SOCKS_PROXY)
+    #[arg(long, global = true, value_name = "URL")]
+    proxy: Option<String>,
+
+    /// Comma-separated proxy bypass list (overrides NO_PROXY)
+    #[arg(long, global = true, value_name = "LIST")]
+    no_proxy: Option<String>,
+
+    /// MCP transport when no subcommand is given
+    #[arg(long, value_enum, default_value_t = Transport::Stdio)]
+    transport: Transport,
+
+    /// Listen host for Streamable HTTP mode
+    #[arg(long, env = "MCP_HOST", default_value = "127.0.0.1")]
+    host: String,
+
+    /// Listen port for Streamable HTTP mode
+    #[arg(long, env = "MCP_PORT", default_value_t = 8080)]
+    port: u16,
+
+    /// Optional API key for Streamable HTTP mode (Bearer or X-API-Key)
+    #[arg(long, env = "MCP_API_KEY")]
+    api_key: Option<String>,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run MCP server over stdio (default)
+    Stdio,
+    /// Run MCP Streamable HTTP server (/mcp and /health)
+    Http {
+        /// Listen host
+        #[arg(long, env = "MCP_HOST", default_value = "127.0.0.1")]
+        host: String,
+        /// Listen port
+        #[arg(long, env = "MCP_PORT", default_value_t = 8080)]
+        port: u16,
+        /// Optional API key (Bearer or X-API-Key)
+        #[arg(long, env = "MCP_API_KEY")]
+        api_key: Option<String>,
+    },
+    /// Run a single prompt to completion from the CLI via Pi RPC
+    Run {
+        /// Task prompt for the Pi coding agent
+        prompt: String,
+        /// Repository or working directory Pi should operate in
+        #[arg(long, default_value = ".")]
+        cwd: String,
+        /// Optional model pattern (e.g. deepseek-v4-pro or provider/model)
+        #[arg(long)]
+        model: Option<String>,
+        /// Timeout in seconds
+        #[arg(long, default_value_t = DEFAULT_RUN_TIMEOUT_SECS)]
+        timeout_secs: u64,
+    },
+}
 
 /// Live view of one Pi session, updated by the reader task.
 struct Live {
@@ -49,17 +129,17 @@ impl Status {
     }
 }
 
-struct Session {
+pub(crate) struct Session {
     id: String,
     cwd: String,
     pid: Option<u32>,
     writer: mpsc::Sender<Value>,
-    live: std::sync::Arc<Mutex<Live>>,
-    turn_done: std::sync::Arc<Notify>,
+    live: Arc<Mutex<Live>>,
+    turn_done: Arc<Notify>,
     child: Mutex<Child>,
 }
 
-type Registry = std::sync::Arc<Mutex<HashMap<String, std::sync::Arc<Session>>>>;
+pub(crate) type Registry = Arc<Mutex<HashMap<String, Arc<Session>>>>;
 
 fn next_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -176,7 +256,11 @@ fn search_path(bin: &str) -> Option<String> {
     None
 }
 
-async fn spawn_session(cwd: &str, model_args: &[String]) -> Result<std::sync::Arc<Session>> {
+async fn spawn_session(
+    cwd: &str,
+    model_args: &[String],
+    proxy: &ProxyConfig,
+) -> Result<Arc<Session>> {
     let pi_bin = resolve_pi_bin()?;
     let mut cmd = Command::new(&pi_bin);
     cmd.arg("--mode")
@@ -203,6 +287,10 @@ async fn spawn_session(cwd: &str, model_args: &[String]) -> Result<std::sync::Ar
             cmd.env(key, value);
         }
     }
+
+    // Apply resolved proxy settings after PI_ENV_FILE so explicit CLI --proxy/--no-proxy
+    // and resolved environment proxy settings always propagate cleanly to Pi subprocesses.
+    proxy.apply_to_command(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -462,7 +550,12 @@ fn error_result(text: impl Into<String>) -> Result<Value> {
     Ok(json!({"content": [{"type": "text", "text": text.into()}], "isError": true}))
 }
 
-async fn call_tool(registry: Registry, name: &str, args: &Value) -> Result<Value> {
+async fn call_tool(
+    registry: Registry,
+    proxy: &ProxyConfig,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
     let str_arg = |key: &str| args.get(key).and_then(Value::as_str).map(str::to_string);
 
     match name {
@@ -470,7 +563,8 @@ async fn call_tool(registry: Registry, name: &str, args: &Value) -> Result<Value
             let (Some(prompt), Some(cwd)) = (str_arg("prompt"), str_arg("cwd")) else {
                 return error_result("prompt and cwd are required");
             };
-            let session = spawn_session(&cwd, &model_args(str_arg("model").as_deref())).await?;
+            let session =
+                spawn_session(&cwd, &model_args(str_arg("model").as_deref()), proxy).await?;
             registry
                 .lock()
                 .await
@@ -507,7 +601,8 @@ async fn call_tool(registry: Registry, name: &str, args: &Value) -> Result<Value
             let (Some(prompt), Some(cwd)) = (str_arg("prompt"), str_arg("cwd")) else {
                 return error_result("prompt and cwd are required");
             };
-            let session = spawn_session(&cwd, &model_args(str_arg("model").as_deref())).await?;
+            let session =
+                spawn_session(&cwd, &model_args(str_arg("model").as_deref()), proxy).await?;
             registry
                 .lock()
                 .await
@@ -591,19 +686,66 @@ async fn call_tool(registry: Registry, name: &str, args: &Value) -> Result<Value
     }
 }
 
-// ── MCP stdio transport ──────────────────────────────────────────────────────────
+// ── MCP JSON-RPC dispatch & transports ──────────────────────────────────────────
 
-fn result_envelope(id: &Value, result: Value) -> Value {
+pub(crate) fn result_envelope(id: &Value, result: Value) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "result": result})
 }
 
-fn error_envelope(id: &Value, code: i64, message: &str) -> Value {
+pub(crate) fn error_envelope(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let registry: Registry = std::sync::Arc::new(Mutex::new(HashMap::new()));
+pub(crate) async fn handle_rpc_request(
+    registry: Registry,
+    proxy: Arc<ProxyConfig>,
+    request: Value,
+) -> Option<Value> {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    let method = request
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    // Notifications carry no id and expect no reply.
+    if id.is_null() {
+        return None;
+    }
+
+    let response = match method.as_str() {
+        "initialize" => result_envelope(
+            &id,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
+            }),
+        ),
+        "ping" => result_envelope(&id, json!({})),
+        "tools/list" => result_envelope(&id, json!({"tools": tool_definitions()})),
+        "tools/call" => {
+            let name = request
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = request
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match call_tool(registry, &proxy, &name, &args).await {
+                Ok(result) => result_envelope(&id, result),
+                Err(err) => error_envelope(&id, -32603, &err.to_string()),
+            }
+        }
+        other => error_envelope(&id, -32601, &format!("method not found: {other}")),
+    };
+
+    Some(response)
+}
+
+async fn run_stdio(registry: Registry, proxy: Arc<ProxyConfig>) -> Result<()> {
     let (out_tx, mut out_rx) = mpsc::channel::<Value>(64);
 
     tokio::spawn(async move {
@@ -626,54 +768,64 @@ async fn main() -> Result<()> {
         let Ok(request) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-
-        // Notifications carry no id and expect no reply.
-        if id.is_null() {
-            continue;
-        }
 
         let registry = registry.clone();
+        let proxy = proxy.clone();
         let out_tx = out_tx.clone();
         tokio::spawn(async move {
-            let response = match method.as_str() {
-                "initialize" => result_envelope(
-                    &id,
-                    json!({
-                        "protocolVersion": PROTOCOL_VERSION,
-                        "capabilities": {"tools": {"listChanged": false}},
-                        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
-                    }),
-                ),
-                "ping" => result_envelope(&id, json!({})),
-                "tools/list" => result_envelope(&id, json!({"tools": tool_definitions()})),
-                "tools/call" => {
-                    let name = request
-                        .pointer("/params/name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let args = request
-                        .pointer("/params/arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
-                    match call_tool(registry, &name, &args).await {
-                        Ok(result) => result_envelope(&id, result),
-                        Err(err) => error_envelope(&id, -32603, &err.to_string()),
-                    }
-                }
-                other => error_envelope(&id, -32601, &format!("method not found: {other}")),
-            };
-            let _ = out_tx.send(response).await;
+            if let Some(response) = handle_rpc_request(registry, proxy, request).await {
+                let _ = out_tx.send(response).await;
+            }
         });
     }
 
     Ok(())
+}
+
+async fn run_cli_prompt(
+    prompt: &str,
+    cwd: &str,
+    model: Option<&str>,
+    timeout_secs: u64,
+    proxy: &ProxyConfig,
+) -> Result<()> {
+    let session = spawn_session(cwd, &model_args(model), proxy).await?;
+    let request = json!({"id": next_id(), "type": "prompt", "message": prompt});
+    session.writer.send(request).await?;
+    let result = wait_for_turn(&session, Duration::from_secs(timeout_secs)).await;
+    let _ = session.child.lock().await.kill().await;
+    let text = result?;
+    println!("{text}");
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let proxy = Arc::new(ProxyConfig::resolve(
+        cli.proxy.as_deref(),
+        cli.no_proxy.as_deref(),
+    ));
+    let registry: Registry = Arc::new(Mutex::new(HashMap::new()));
+
+    match cli.command {
+        Some(Commands::Stdio) => run_stdio(registry, proxy).await,
+        Some(Commands::Http {
+            host,
+            port,
+            api_key,
+        }) => http::serve(&host, port, api_key, registry, proxy).await,
+        Some(Commands::Run {
+            prompt,
+            cwd,
+            model,
+            timeout_secs,
+        }) => run_cli_prompt(&prompt, &cwd, model.as_deref(), timeout_secs, &proxy).await,
+        None => match cli.transport {
+            Transport::Stdio => run_stdio(registry, proxy).await,
+            Transport::Http => http::serve(&cli.host, cli.port, cli.api_key, registry, proxy).await,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -732,5 +884,70 @@ mod tests {
             model_args(Some("deepseek-v4-pro")),
             vec!["--model".to_string(), "deepseek-v4-pro".to_string()]
         );
+    }
+
+    #[test]
+    fn cli_parses_global_proxy_and_hosting_modes() {
+        let default_cli = Cli::try_parse_from(["pi-bridge"]).unwrap();
+        assert_eq!(default_cli.transport, Transport::Stdio);
+        assert!(default_cli.command.is_none());
+
+        let http_cli = Cli::try_parse_from([
+            "pi-bridge",
+            "http",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "9090",
+            "--api-key",
+            "k123",
+            "--proxy",
+            "http://proxy:8080",
+            "--no-proxy",
+            "localhost,127.0.0.1",
+        ])
+        .unwrap();
+        assert_eq!(http_cli.proxy.as_deref(), Some("http://proxy:8080"));
+        assert_eq!(http_cli.no_proxy.as_deref(), Some("localhost,127.0.0.1"));
+        match http_cli.command {
+            Some(Commands::Http {
+                host,
+                port,
+                api_key,
+            }) => {
+                assert_eq!(host, "0.0.0.0");
+                assert_eq!(port, 9090);
+                assert_eq!(api_key.as_deref(), Some("k123"));
+            }
+            other => panic!("expected Http subcommand, got {other:?}"),
+        }
+
+        let run_cli = Cli::try_parse_from([
+            "pi-bridge",
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+            "run",
+            "--cwd",
+            "/tmp",
+            "--model",
+            "deepseek-v4-pro",
+            "fix the bug",
+        ])
+        .unwrap();
+        assert_eq!(run_cli.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+        match run_cli.command {
+            Some(Commands::Run {
+                prompt,
+                cwd,
+                model,
+                timeout_secs,
+            }) => {
+                assert_eq!(prompt, "fix the bug");
+                assert_eq!(cwd, "/tmp");
+                assert_eq!(model.as_deref(), Some("deepseek-v4-pro"));
+                assert_eq!(timeout_secs, DEFAULT_RUN_TIMEOUT_SECS);
+            }
+            other => panic!("expected Run subcommand, got {other:?}"),
+        }
     }
 }

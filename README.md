@@ -1,12 +1,13 @@
 # pi-bridge
 
-An MCP server that drives the [Pi coding agent](https://github.com/earendil-works/pi) over its
-own RPC protocol, so any MCP client — Hermes, an editor, another agent — can start work in a
-repository, watch it run, steer it mid-turn, and stop it cleanly.
+An MCP server and CLI bridge that drives the [Pi coding agent](https://github.com/earendil-works/pi)
+over its own RPC protocol, so any MCP client — Hermes, an editor, another agent — can start work in
+a repository, watch it run, steer it mid-turn, and stop it cleanly.
 
 `pi -p "task"` is a one-shot: it blocks, tells you nothing until it exits, and you cannot correct
 it while it works. Pi's RPC mode (`pi --mode rpc`) is a long-lived process speaking JSONL on
-stdin/stdout. This bridge turns that into six MCP tools.
+stdin/stdout. This bridge turns that into six MCP tools over stdio or Streamable HTTP, plus a direct
+CLI runner.
 
 ## Tools
 
@@ -24,33 +25,111 @@ Sessions are in-process: one Pi subprocess per session, killed when the bridge e
 ## Install
 
 ```bash
-cargo install --git https://github.com/hongkong-ai-labs/pi-bridge
+cargo install --git https://github.com/hongkongkiwi-ai-lab/pi-bridge
 # or build locally
 cargo build --release   # target/release/pi-bridge
 ```
 
-Pi itself must be on `PATH` (npm global `@earendil-works/pi-coding-agent`). Its model
+Pi itself must be available (`npm install -g @earendil-works/pi-coding-agent`). Its model
 credentials come from the environment it inherits — Pi reads `DEEPSEEK_API_KEY`,
 `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` and friends, or `~/.pi/agent/auth.json`.
 
-## Wire it into Hermes
+## Hosting & Usage Modes
+
+### 1. MCP stdio (default)
+
+```bash
+pi-bridge
+# or explicitly:
+pi-bridge stdio
+```
+
+Wire it into Hermes:
 
 ```bash
 hermes mcp add pi --command /path/to/pi-bridge \
-  --env DEEPSEEK_API_KEY=... OPENROUTER_API_KEY=...
+  --env PI_ENV_FILE=/Users/you/.hermes/.env
 ```
 
-Then start a new session (or `/reload-mcp`) and the six tools are callable.
+Any other MCP client works the same way: it speaks MCP `2025-06-18` (`initialize`, `ping`,
+`tools/list`, `tools/call`).
 
-Any other MCP client works the same way: it is a plain stdio server speaking MCP
-`2025-06-18` (`initialize`, `tools/list`, `tools/call`).
+### 2. MCP Streamable HTTP
+
+Expose `/mcp` (POST/DELETE) and `/health` (GET) over HTTP:
+
+```bash
+pi-bridge http --host 127.0.0.1 --port 8080 --api-key "$MCP_API_KEY"
+# or using top-level transport flag:
+pi-bridge --transport http --host 0.0.0.0 --port 8080
+```
+
+- `GET /health` returns `200 OK` JSON (`{"status":"ok","server":"pi-bridge","version":"..."}`) and
+  does not require authentication.
+- `POST /mcp` accepts JSON-RPC 2.0 requests (single or batch) and returns `202 Accepted` for
+  notifications.
+- When `--api-key` or `MCP_API_KEY` is set, `/mcp` requires either
+  `Authorization: Bearer <key>` or `X-API-Key: <key>`.
+
+### 3. Direct CLI
+
+Run a single prompt to completion from the command line:
+
+```bash
+pi-bridge run --cwd /path/to/repo --model deepseek-v4-pro "Add unit tests for parser.rs"
+```
+
+### 4. Container (Docker / Apple Container)
+
+The included multi-stage `Dockerfile` builds a multi-arch OCI image (`linux/amd64`, `linux/arm64`)
+with both `pi-bridge` and `@earendil-works/pi-coding-agent` preinstalled:
+
+```bash
+docker build -t pi-bridge .
+docker run --rm -p 8080:8080 \
+  -v /path/to/repo:/workspace \
+  -e MCP_API_KEY=change-me \
+  -e DEEPSEEK_API_KEY=... \
+  pi-bridge
+```
+
+## Proxy Support
+
+Global flags `--proxy <URL>` and `--no-proxy <LIST>` work across all modes (`stdio`, `http`, `run`)
+and propagate resolved proxy environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`,
+`NO_PROXY`, and lowercase equivalents; plus `SOCKS_PROXY` for `socks*://` URLs) to every spawned
+Pi subprocess.
+
+```bash
+pi-bridge --proxy http://proxy.corp:8080 --no-proxy localhost,127.0.0.1,.internal
+pi-bridge http --proxy socks5://127.0.0.1:1080 --port 8080
+```
+
+Environment variable precedence (case-insensitive) when `--proxy` is not provided:
+
+1. `MCP_PROXY`
+2. `HTTPS_PROXY`
+3. `HTTP_PROXY`
+4. `ALL_PROXY`
+5. `SOCKS_PROXY`
+
+For bypass rules, `--no-proxy` overrides `NO_PROXY` / `no_proxy`.
+
+**Override warning:** When both `--proxy` and any proxy environment variable are set (or both
+`--no-proxy` and `NO_PROXY`/`no_proxy` are set), `pi-bridge` prints a warning to `stderr` (never
+`stdout`, keeping MCP stdio framing clean) with any embedded URL credentials redacted (`***@`).
 
 ## Configuration
 
-| Env var | Meaning |
+| Env var / Flag | Meaning |
 |---|---|
 | `PI_BIN` | Absolute path to the Pi binary. Optional: without it the bridge searches `PATH`, then `~/.nvm/versions/node/*/bin`, Homebrew, `~/.local/bin`, `~/.bun/bin` and `~/.pi/bin` |
-| `PI_ENV_FILE` | A `.env` whose `KEY=VALUE` lines are passed to each Pi child |
+| `PI_ENV_FILE` | A `.env` whose `KEY=VALUE` lines are passed to each Pi child (so secrets never land in MCP client config) |
+| `--proxy <URL>` | Outbound proxy URL for Pi subprocesses (overrides `MCP_PROXY`, `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `SOCKS_PROXY`) |
+| `--no-proxy <LIST>` | Comma-separated proxy bypass list (overrides `NO_PROXY`) |
+| `--host` / `MCP_HOST` | Listen host for Streamable HTTP mode (default `127.0.0.1`) |
+| `--port` / `MCP_PORT` | Listen port for Streamable HTTP mode (default `8080`) |
+| `--api-key` / `MCP_API_KEY` | Optional API key for Streamable HTTP `/mcp` authentication |
 
 ### Why the binary is resolved by hand
 
@@ -83,10 +162,3 @@ Per-call: `cwd` is required (`pi_run`, `pi_start`), and `model` maps to Pi's `--
 ## Licence
 
 MIT.
-
-`PI_ENV_FILE` is the safe way to supply credentials: it names a `.env` file whose `KEY=VALUE`
-lines are handed to each Pi child, so keys never land in `config.yaml`:
-
-```bash
-hermes mcp add pi --command /path/to/pi-bridge --env PI_ENV_FILE=/Users/you/.hermes/.env
-```
